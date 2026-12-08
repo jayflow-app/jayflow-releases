@@ -918,6 +918,7 @@ jobs:
           persist-credentials: false
 
       - name: Refuse any other source commit
+        shell: bash
         env:
           EXPECTED_SOURCE_SHA: ${{ needs.fonte.outputs.source_sha }}
         run: |
