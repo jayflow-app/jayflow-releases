@@ -1,0 +1,1419 @@
+name: Release V3
+
+# O workflow de publicação da V3 (DSK-180, PLANO-DESKTOP-168). Mora
+# na vitrine pública como .github/workflows/release.yml; a cópia
+# versionada fica em scripts/release/release-v3.yml e é conferida
+# por scripts/release/testar-release-v3.sh.
+#
+# O fonte é o repositório privado SOURCE_REPO, lido pela deploy key só leitura
+# JAYFLOW_SOURCE_DEPLOY_KEY, exatamente no commit escrito no arquivo FONTE do
+# commit da tag (40 hexadecimais minúsculos). Todo job confere o HEAD contra ele.
+#
+# Dois canais, sempre a partir de uma tag v3.*:
+#   - estável: push da tag vX.Y.Z (sem -dev). O release vira o latest.
+#   - testes: Run workflow (workflow_dispatch) escolhendo a tag vX.Y.Z-dev em
+#     "Use workflow from". O release sai como pré-lançamento, nunca latest, e o
+#     manifesto vai também para o release fixo canal-testes, que é a URL que o
+#     app de testes lê.
+#
+# Os jobs de build e as fumaças são os do .github/workflows/desktop-app.yml
+# sem mudar a receita; a diferença é o carimbo da chave pública (vars), do
+# canal e da URL do manifesto. Os testes do fonte não rodam aqui (os logs são
+# públicos): o aceite é a bateria local no mesmo commit.
+#
+# Só o sign_publish vê a chave privada: no Environment release-v3, com revisor
+# obrigatório, e só a partir de tag v3.*. Os manifestos sobem por último.
+
+on:
+  push:
+    tags: ['v3.*', '!v3.*-dev']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-v3-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REPO: jayflow-app/jayflow-releases
+  SOURCE_REPO: jayflow-app/jayflow
+
+jobs:
+  # Lê a versão da tag, o canal pelo evento e o SHA do FONTE, e monta os
+  # carimbos. O resumo mostra o SHA antes da aprovação do release-v3.
+  fonte:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.fonte.outputs.version }}
+      canal: ${{ steps.fonte.outputs.canal }}
+      source_sha: ${{ steps.fonte.outputs.source_sha }}
+      key_stamp: ${{ steps.fonte.outputs.key_stamp }}
+      app_stamp: ${{ steps.fonte.outputs.app_stamp }}
+    steps:
+      - name: Check out the release tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Read the version, the channel and the pinned source
+        id: fonte
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_REPO: ${{ github.repository }}
+          RELEASE_PUBLIC_KEY: ${{ vars.JAYFLOW_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ "$RUN_REPO" != "$REPO" ]; then
+            echo "::error::this workflow only publishes from $REPO"
+            exit 1
+          fi
+          if [[ "$REF" != refs/tags/v3.* ]]; then
+            echo "::error::a release only starts from a v3.* tag"
+            exit 1
+          fi
+          VERSION="${REF_NAME#v}"
+          if [[ ! "$VERSION" =~ ^3\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})(-dev)?$ ]]; then
+            echo "::error::the tag is not v3.Y.Z or v3.Y.Z-dev"
+            exit 1
+          fi
+          case "$EVENT" in
+            push)
+              CANAL=estavel
+              MANIFEST_URL="https://github.com/$REPO/releases/latest/download/manifesto-v2.json"
+              if [[ "$VERSION" == *-dev ]]; then
+                echo "::error::the stable channel does not take a -dev tag"
+                exit 1
+              fi
+              ;;
+            workflow_dispatch)
+              CANAL=testes
+              MANIFEST_URL="https://github.com/$REPO/releases/download/canal-testes/manifesto-v2.json"
+              if [[ "$VERSION" != *-dev ]]; then
+                echo "::error::the test channel only takes a v3.Y.Z-dev tag"
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::unexpected event"
+              exit 1
+              ;;
+          esac
+          if [ ! -f FONTE ]; then
+            echo "::error::the tag has no FONTE file with the source commit"
+            exit 1
+          fi
+          SOURCE_SHA="$(tr -d '[:space:]' < FONTE)"
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::FONTE must hold one lowercase 40-character commit SHA"
+            exit 1
+          fi
+          # A chave pública vem da variável do repositório, nunca de segredo.
+          if [ -z "$RELEASE_PUBLIC_KEY" ] \
+            || [ "$(printf '%s' "$RELEASE_PUBLIC_KEY" | base64 -d 2>/dev/null | wc -c)" -ne 32 ]; then
+            echo "::error::vars.JAYFLOW_RELEASE_PUBLIC_KEY is not a base64 ed25519 public key"
+            exit 1
+          fi
+          KEY_STAMP="-X github.com/julubileu/jayflow-v2/internal/updater.PublicKeyBase64=$RELEASE_PUBLIC_KEY"
+          APP_STAMP="$KEY_STAMP -X main.atualizacaoCanal=$CANAL -X main.atualizacaoManifestURL=$MANIFEST_URL"
+          {
+            printf 'version=%s\n' "$VERSION"
+            printf 'canal=%s\n' "$CANAL"
+            printf 'source_sha=%s\n' "$SOURCE_SHA"
+            printf 'key_stamp=%s\n' "$KEY_STAMP"
+            printf 'app_stamp=%s\n' "$APP_STAMP"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "## JayFlow $VERSION, canal $CANAL"
+            echo
+            echo "Fonte: \`$SOURCE_REPO@$SOURCE_SHA\`"
+            echo
+            echo "Chave pública carimbada: \`$RELEASE_PUBLIC_KEY\`"
+            echo
+            echo "Manifesto lido pelo app: \`$MANIFEST_URL\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    needs: fonte
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.fonte.outputs.version }}
+      KEY_STAMP: ${{ needs.fonte.outputs.key_stamp }}
+      APP_STAMP: ${{ needs.fonte.outputs.app_stamp }}
+    steps:
+      # O fonte privado, pela deploy key só leitura, no commit do FONTE da tag.
+      - name: Check out the source at the pinned commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.fonte.outputs.source_sha }}
+          ssh-key: ${{ secrets.JAYFLOW_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Refuse any other source commit
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.fonte.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$EXPECTED_SOURCE_SHA" ]; then
+            echo "::error::the checked-out source is not the commit pinned by FONTE"
+            exit 1
+          fi
+
+      - name: Validate the version input
+        run: scripts/validate-version.sh "$VERSION"
+
+      - name: Record the source identity and epoch
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::checkout HEAD is not a 40-character commit SHA"
+            exit 1
+          fi
+          git diff --exit-code
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "::error::source checkout is dirty"
+            exit 1
+          fi
+          SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$SOURCE_SHA")"
+          if [[ ! "$SOURCE_DATE_EPOCH" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::source commit has no valid positive commit epoch"
+            exit 1
+          fi
+          printf 'SOURCE_SHA=%s\nSOURCE_DATE_EPOCH=%s\n' "$SOURCE_SHA" "$SOURCE_DATE_EPOCH" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: cmd/jayflow/frontend/package-lock.json
+
+      - name: Install the pinned NSIS
+        run: |
+          set -euo pipefail
+          NSIS_PACKAGE_VERSION=3.09-4ubuntu1
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "nsis=$NSIS_PACKAGE_VERSION"
+          if [ "$(dpkg-query -W -f='${Version}' nsis)" != "$NSIS_PACKAGE_VERSION" ]; then
+            echo "::error::installed NSIS package differs from the pinned Ubuntu 24.04 version"
+            exit 1
+          fi
+          makensis -VERSION
+
+      - name: Install frontend dependencies and Wails v2.14.0
+        run: |
+          set -euo pipefail
+          npm ci --prefix cmd/jayflow/frontend --ignore-scripts --no-audit --no-fund
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.14.0
+          printf '%s\n' "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # O .exe embute o cmd/jayflow/frontend/dist versionado (wails.json não tem
+      # frontend:build). Se dist/v3 estiver atrasado em relação a v3/ e core/,
+      # o app sai com a casca velha. O vite build é reproduzível por desenho
+      # (v3/vite.config.mts, v3/testes/reprodutivel.mjs), então gerar de novo
+      # tem de dar os mesmos bytes do commit. Sem navegador.
+      - name: Check that the versioned dist/v3 is current
+        working-directory: cmd/jayflow/frontend
+        run: |
+          set -euo pipefail
+          npm run v3:build
+          cd "$(git rev-parse --show-toplevel)"
+          if ! git diff --exit-code --stat -- cmd/jayflow/frontend/dist/v3; then
+            echo "::error::versioned dist/v3 is stale: run npm run v3:build and commit"
+            exit 1
+          fi
+          if [ -n "$(git status --porcelain --untracked-files=all -- cmd/jayflow/frontend/dist/v3)" ]; then
+            git status --porcelain --untracked-files=all -- cmd/jayflow/frontend/dist/v3
+            echo "::error::vite build created files missing from the versioned dist/v3"
+            exit 1
+          fi
+
+      # O lado servidor é sempre Linux: o app leva o jayflowd linux/amd64 e o
+      # linux/arm64 para o auto-deploy (cmd/jayflow/daemonbin.go embute
+      # cmd/jayflow/embedded e escolhe pelo uname -m do destino, DG-58).
+      - name: Build the embedded Linux daemons
+        run: |
+          set -euo pipefail
+          mkdir -p cmd/jayflow/embedded
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP}" \
+            -o cmd/jayflow/embedded/jayflowd ./cmd/jayflowd
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP}" \
+            -o cmd/jayflow/embedded/jayflowd-linux-arm64 ./cmd/jayflowd
+          sha256sum cmd/jayflow/embedded/jayflowd cmd/jayflow/embedded/jayflowd-linux-arm64
+
+      - name: Verify the embedded Linux daemons
+        run: |
+          set -euo pipefail
+          DAEMON_AMD64_VERSION="$(cmd/jayflow/embedded/jayflowd --version)"
+          if [ "$DAEMON_AMD64_VERSION" != "$VERSION" ]; then
+            echo "::error::embedded amd64 daemon version differs from VERSION"
+            exit 1
+          fi
+          # readelf só lê o cabeçalho; não executa arm64 no runner amd64.
+          ARM64_HEADER="$(LC_ALL=C readelf -h cmd/jayflow/embedded/jayflowd-linux-arm64)"
+          if ! grep -Eq '^[[:space:]]*Machine:[[:space:]]+AArch64$' <<<"$ARM64_HEADER"; then
+            echo "::error::embedded arm64 daemon is not ELF EM_AARCH64"
+            exit 1
+          fi
+          printf 'amd64 --version: %s\narm64: EM_AARCH64\n' "$DAEMON_AMD64_VERSION"
+          printf 'DAEMON_AMD64_VERSION=%s\nDAEMON_ARM64_ARCH=EM_AARCH64\n' "$DAEMON_AMD64_VERSION" >> "$GITHUB_ENV"
+
+      # A única diferença da receita do desktop-app.yml: o APP_STAMP do job
+      # fonte carimba a chave pública de release (vars, nunca segredo), o canal
+      # e a URL do manifesto desse canal.
+      - name: Build the stamped Windows app and NSIS installer twice
+        working-directory: cmd/jayflow
+        run: |
+          set -euo pipefail
+          stamp_windows_metadata() {
+            node - "$VERSION" "$SOURCE_SHA" <<'NODE'
+          const fs = require('node:fs');
+          const version = process.argv[2];
+          const sourceSHA = process.argv[3];
+          const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-dev)?$/.exec(version);
+          if (!match || match.slice(1, 4).some((value) => Number(value) > 65535)) {
+            throw new Error('version is outside the Windows X.Y.Z bounds');
+          }
+          if (!/^[0-9a-f]{40}$/.test(sourceSHA)) {
+            throw new Error('source SHA must be a lowercase 40-character commit SHA');
+          }
+          const productVersion = `${match[1]}.${match[2]}.${match[3]}`;
+          const path = 'wails.json';
+          const config = JSON.parse(fs.readFileSync(path, 'utf8'));
+          if (!config.info || typeof config.info !== 'object') {
+            throw new Error('wails.json has no info object');
+          }
+          config.info.productVersion = productVersion;
+          config.info.comments = `source_sha=${sourceSHA}`;
+          fs.writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+          NODE
+          }
+
+          build_windows_app() {
+            wails build "$@" -platform windows/amd64 -webview2 download -installscope user -trimpath \
+              -ldflags "-X main.DaemonVersion=${VERSION} -X main.AppVersion=${VERSION} ${APP_STAMP}"
+          }
+
+          NSIS_PROJECT="build/windows/installer/project.nsi"
+          NSIS_TOOLS="build/windows/installer/wails_tools.nsh"
+          NSIS_BOOTSTRAPPER="build/windows/installer/tmp/MicrosoftEdgeWebview2Setup.exe"
+
+          # O project.nsi é o do repositório (DSK-43a): o Wails o mantém quando
+          # existe e só regrava o wails_tools.nsh e o bootstrapper. Se o build
+          # trocar um byte dele, o instalador não é o revisado.
+          audit_nsis_project() {
+            if ! git ls-files --error-unmatch -- "$NSIS_PROJECT" >/dev/null; then
+              echo "::error::$NSIS_PROJECT must be tracked in the repository"
+              exit 1
+            fi
+            if ! git diff --quiet HEAD -- "$NSIS_PROJECT"; then
+              echo "::error::the Wails build changed the versioned $NSIS_PROJECT"
+              exit 1
+            fi
+            for GENERATED_INPUT in "$NSIS_PROJECT" "$NSIS_TOOLS" "$NSIS_BOOTSTRAPPER"; do
+              if [ ! -f "$GENERATED_INPUT" ]; then
+                echo "::error::missing required NSIS input $GENERATED_INPUT"
+                exit 1
+              fi
+            done
+            mapfile -t DATE_SAVE_DIRECTIVES \
+              < <(grep -nE '^[[:space:]]*SetDateSave([[:space:]]|$)' "$NSIS_PROJECT" || true)
+            if [ "${#DATE_SAVE_DIRECTIVES[@]}" -ne 1 ] \
+              || [ "${DATE_SAVE_DIRECTIVES[0]}" != "2:SetDateSave off" ]; then
+              echo "::error::project.nsi must contain only exact line 2: SetDateSave off"
+              exit 1
+            fi
+            mapfile -t TOOLS_INCLUDES \
+              < <(grep -nFx '!include "wails_tools.nsh"' "$NSIS_PROJECT" || true)
+            if [ "${#TOOLS_INCLUDES[@]}" -ne 1 ] \
+              || (( ${TOOLS_INCLUDES[0]%%:*} <= 2 )); then
+              echo "::error::SetDateSave off must precede the unique Wails tools include"
+              exit 1
+            fi
+            if grep -qE '^[[:space:]]*SetDateSave([[:space:]]|$)' "$NSIS_TOOLS"; then
+              echo "::error::wails_tools.nsh must not override the project SetDateSave policy"
+              exit 1
+            fi
+          }
+
+          make_nsis() {
+            audit_nsis_project
+            (
+              cd "$(dirname "$NSIS_PROJECT")"
+              makensis \
+                "-DARG_WAILS_AMD64_BINARY=../../bin/JayFlow.exe" \
+                -DWAILS_INSTALL_SCOPE=user \
+                -DREQUEST_EXECUTION_LEVEL=user \
+                project.nsi
+            )
+            if [ ! -f "$NSIS_OUTPUT" ]; then
+              echo "::error::manual makensis did not produce the amd64 installer"
+              exit 1
+            fi
+          }
+
+          stamp_windows_metadata
+          FIRST_BUILD_DIR="$RUNNER_TEMP/first-windows-build"
+          mkdir "$FIRST_BUILD_DIR"
+          rm -rf -- build/bin
+          build_windows_app -nsis
+          mapfile -d '' -t NSIS_OUTPUTS \
+            < <(find build/bin -maxdepth 1 -type f -name '*-amd64-installer.exe' -print0)
+          if [ "${#NSIS_OUTPUTS[@]}" -ne 1 ]; then
+            echo "::error::Wails NSIS generation must produce exactly one amd64 installer"
+            exit 1
+          fi
+          NSIS_OUTPUT="${NSIS_OUTPUTS[0]}"
+          # O makensis manual, com o SetDateSave off da linha 2 do project.nsi
+          # versionado, sai igual a cada rodada; o do Wails não conta.
+          rm -f -- "$NSIS_OUTPUT"
+          make_nsis
+          cp build/bin/JayFlow.exe "$FIRST_BUILD_DIR/JayFlow.exe"
+          cp "$NSIS_OUTPUT" "$FIRST_BUILD_DIR/installer.exe"
+
+          git restore --worktree -- wails.json frontend/wailsjs/go/models.ts
+          stamp_windows_metadata
+          rm -rf -- build/bin
+          build_windows_app
+          make_nsis
+          if ! cmp "$FIRST_BUILD_DIR/JayFlow.exe" build/bin/JayFlow.exe; then
+            echo "::error::portable Windows build is not byte-for-byte reproducible"
+            exit 1
+          fi
+          if ! cmp "$FIRST_BUILD_DIR/installer.exe" "$NSIS_OUTPUT"; then
+            echo "::error::NSIS setup build is not byte-for-byte reproducible"
+            exit 1
+          fi
+          sha256sum "$FIRST_BUILD_DIR/JayFlow.exe" build/bin/JayFlow.exe \
+            "$FIRST_BUILD_DIR/installer.exe" "$NSIS_OUTPUT"
+
+      - name: Audit Wails-generated changes
+        run: |
+          set -euo pipefail
+          git restore --worktree -- cmd/jayflow/wails.json
+          sed -i 's/^[[:blank:]]*$//' cmd/jayflow/frontend/wailsjs/go/models.ts
+          git diff --check
+          git diff --exit-code
+          mapfile -d '' -t UNTRACKED_FILES < <(git ls-files --others --exclude-standard -z)
+          if [ "${#UNTRACKED_FILES[@]}" -ne 0 ]; then
+            echo "::error::the build left untracked non-ignored files"
+            printf 'untracked: %s\n' "${UNTRACKED_FILES[@]}" >&2
+            exit 1
+          fi
+
+      - name: Stage the unsigned Windows app
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dist"
+          mkdir -p "$out"
+          cp cmd/jayflow/build/bin/JayFlow.exe "$out/JayFlow-${VERSION}.exe"
+          mapfile -d '' -t INSTALLERS \
+            < <(find cmd/jayflow/build/bin -maxdepth 1 -type f -name '*-amd64-installer.exe' -print0)
+          if [ "${#INSTALLERS[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one amd64 NSIS installer"
+            exit 1
+          fi
+          cp "${INSTALLERS[0]}" "$out/JayFlow-${VERSION}-setup.exe"
+          cp cmd/jayflow/embedded/jayflowd "$out/jayflowd-${VERSION}-linux-amd64"
+          cp cmd/jayflow/embedded/jayflowd-linux-arm64 "$out/jayflowd-${VERSION}-linux-arm64"
+          (cd "$out" && sha256sum "JayFlow-${VERSION}.exe" "JayFlow-${VERSION}-setup.exe" \
+            "jayflowd-${VERSION}-linux-amd64" "jayflowd-${VERSION}-linux-arm64" > SHA256SUMS && cat SHA256SUMS)
+          if ! WAILS_VERSION="$(NO_COLOR=1 wails version | sed 's/\r$//' |
+            awk '/^v[0-9]+\.[0-9]+\.[0-9]+$/ { if (!found++) print } END { exit !found }')"; then
+            echo "::error::wails version did not return a valid vMAJOR.MINOR.PATCH line"
+            exit 1
+          fi
+          # NSIS usa vMAJOR.MINOR, com revisão de pacote opcional (v3.09-4).
+          if ! NSIS_VERSION="$(makensis -VERSION | sed 's/\r$//' |
+            awk '/^v[0-9]+\.[0-9]+(-[0-9]+)?$/ { if (!found++) print } END { exit !found }')"; then
+            echo "::error::makensis -VERSION did not return a valid vMAJOR.MINOR[-REVISION] line"
+            exit 1
+          fi
+          export WAILS_VERSION NSIS_VERSION
+          python3 - "$out" <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+          import sys
+
+          out = pathlib.Path(sys.argv[1])
+          binaries = []
+          for line in (out / "SHA256SUMS").read_text().splitlines():
+              sha256, name = line.split("  ", 1)
+              binaries.append({"name": name, "sha256": sha256})
+          package = {
+              "version": os.environ["VERSION"],
+              "source_sha": os.environ["SOURCE_SHA"],
+              "source_date": datetime.datetime.fromtimestamp(
+                  int(os.environ["SOURCE_DATE_EPOCH"]), datetime.timezone.utc
+              ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "wails_version": os.environ["WAILS_VERSION"],
+              "nsis_version": os.environ["NSIS_VERSION"],
+              "binaries": binaries,
+              "daemon_amd64_version": os.environ["DAEMON_AMD64_VERSION"],
+              "daemon_arm64_arch": os.environ["DAEMON_ARM64_ARCH"],
+              "scope": "windows-amd64",
+          }
+          (out / "pacote.json").write_text(json.dumps(package, indent=2) + "\n", encoding="utf-8")
+          PY
+          {
+            echo "## JayFlow ${VERSION} para Windows amd64"
+            echo
+            echo "beta: Windows 64 bits (amd64)"
+            echo
+            echo "**Beta para testadores convidados, sem certificado.** O Windows SmartScreen avisa ao abrir o instalador; a Ajuda explica o que fazer em 1.1 Instalar, no SmartScreen (Mais informações e depois Executar assim mesmo)."
+            echo
+            echo "Fonte: \`${SOURCE_SHA}\`. Build reproduzível: duas rodadas idênticas byte a byte."
+            echo
+            echo '```'
+            cat "$out/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the Windows app
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-windows
+          path: |
+            ${{ runner.temp }}/dist/JayFlow-${{ needs.fonte.outputs.version }}.exe
+            ${{ runner.temp }}/dist/JayFlow-${{ needs.fonte.outputs.version }}-setup.exe
+            ${{ runner.temp }}/dist/jayflowd-${{ needs.fonte.outputs.version }}-linux-amd64
+            ${{ runner.temp }}/dist/jayflowd-${{ needs.fonte.outputs.version }}-linux-arm64
+            ${{ runner.temp }}/dist/pacote.json
+            ${{ runner.temp }}/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Fumaça do .exe (DSK-04): abre o app no windows-latest com JAYFLOW_FUMACA
+  # (cmd/jayflow/fumaca.go). Quando a página da casca carrega, o app grava um
+  # JSON curto e fecha sozinho pelo caminho normal; em 90 s sem a casca, grava
+  # o erro e sai com 1. Não há daemon local no Windows: o esperado é a casca
+  # em /v3/ sem lugar ligado. Nada de captura de tela.
+  # Desde a DSK-43a a fumaça roda no exe instalado: o job instala o setup.exe
+  # em silêncio como o usuário do runner, confere pasta, atalhos e a entrada
+  # de desinstalação em HKCU, roda a fumaça e desinstala em silêncio,
+  # conferindo que tudo saiu. A pasta do Linux do JayFlow é da DSK-43b.
+  fumaca:
+    needs: [fonte, windows]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ needs.fonte.outputs.version }}
+      SENTINELA_CONTEUDO: not a JayFlow app file, the uninstall must keep it
+    steps:
+      - name: Download the Windows app
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-windows
+          path: ${{ runner.temp }}/app
+
+      - name: Verify the app and the installer against SHA256SUMS
+        working-directory: ${{ runner.temp }}/app
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($arquivo in @("JayFlow-$env:VERSION.exe", "JayFlow-$env:VERSION-setup.exe")) {
+            $linhas = @(Get-Content -LiteralPath SHA256SUMS | Where-Object { $_ -match "^[0-9a-f]{64}  $([regex]::Escape($arquivo))$" })
+            if ($linhas.Count -ne 1) {
+              Write-Output "::error::SHA256SUMS has no single line for $arquivo"
+              exit 1
+            }
+            $esperado = $linhas[0].Substring(0, 64)
+            $obtido = (Get-FileHash -LiteralPath $arquivo -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($obtido -ne $esperado) {
+              Write-Output "::error::$arquivo sha256 $obtido differs from SHA256SUMS $esperado"
+              exit 1
+            }
+            Write-Output "$arquivo sha256 $obtido"
+          }
+
+      # A chave do Evergreen Runtime que a Microsoft documenta para detectar o
+      # WebView2 ("Detect if a WebView2 Runtime is already installed"): valor
+      # pv em EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}, por
+      # máquina (WOW6432Node no Windows 64 bits) ou por usuário. Só leitura.
+      # Sem o Runtime, o .exe (wails -webview2 download) pararia num diálogo
+      # pedindo o download; aqui o job falha dizendo isso, sem instalar nada.
+      - name: Record the WebView2 Runtime
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cliente = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          $chaves = @(
+            "HKLM:\SOFTWARE\WOW6432Node\$cliente",
+            "HKLM:\SOFTWARE\$cliente",
+            "HKCU:\Software\$cliente"
+          )
+          $versao = $null
+          foreach ($chave in $chaves) {
+            $pv = (Get-ItemProperty -LiteralPath $chave -Name pv -ErrorAction SilentlyContinue).pv
+            Write-Output "${chave}: pv=$pv"
+            if (-not $versao -and $pv -and $pv -ne '0.0.0.0') { $versao = $pv }
+          }
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Output "OS: $($os.Caption) $($os.Version)"
+          Write-Output "Session: $([Environment]::UserInteractive) interactive, user $([Environment]::UserName)"
+          "### WebView2 Runtime`n`n``$(if ($versao) { $versao } else { 'ausente' })`` em $($os.Caption) $($os.Version)`n" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if (-not $versao) {
+            Write-Output "::error::WebView2 Runtime is not installed on this runner; the app would stop at the download prompt"
+            exit 1
+          }
+
+      # O que o project.nsi instala por usuário (DSK-43a): a pasta em
+      # %LOCALAPPDATA%\Programs\JayFlow, os atalhos do Menu Iniciar e da Área de
+      # Trabalho e a entrada JayFlowJayFlow (companyName + productName do
+      # wails.json) em HKCU. Antes de instalar, nada disso pode existir, para
+      # que a conferência depois de desinstalar prove a remoção.
+      - name: Install the setup silently as the runner user
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pasta = Join-Path $env:LOCALAPPDATA 'Programs\JayFlow'
+          $atalhos = @(
+            (Join-Path ([Environment]::GetFolderPath('Programs')) 'JayFlow.lnk'),
+            (Join-Path ([Environment]::GetFolderPath('Desktop')) 'JayFlow.lnk')
+          )
+          $chave = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JayFlowJayFlow'
+          $chavesMaquina = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\JayFlowJayFlow',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\JayFlowJayFlow'
+          )
+          foreach ($caminho in @($pasta) + $atalhos + @($chave) + $chavesMaquina) {
+            if (Test-Path -LiteralPath $caminho) {
+              Write-Output "::error::$caminho already exists before the install"
+              exit 1
+            }
+          }
+          $setup = Join-Path $env:RUNNER_TEMP "app\JayFlow-$env:VERSION-setup.exe"
+          $proc = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          Write-Output "setup /S exit code $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) {
+            Write-Output "::error::silent install exited with $($proc.ExitCode)"
+            exit 1
+          }
+          $falhas = @()
+          $exe = Join-Path $pasta 'JayFlow.exe'
+          foreach ($arquivo in @($exe, (Join-Path $pasta 'uninstall.exe'))) {
+            if (-not (Test-Path -LiteralPath $arquivo -PathType Leaf)) { $falhas += "missing $arquivo" }
+          }
+          if (Test-Path -LiteralPath $exe -PathType Leaf) {
+            $portatil = Join-Path $env:RUNNER_TEMP "app\JayFlow-$env:VERSION.exe"
+            $hashInstalado = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+            $hashPortatil = (Get-FileHash -LiteralPath $portatil -Algorithm SHA256).Hash
+            if ($hashInstalado -ne $hashPortatil) { $falhas += "installed JayFlow.exe differs from the portable exe" }
+          }
+          $shell = New-Object -ComObject WScript.Shell
+          foreach ($atalho in $atalhos) {
+            if (-not (Test-Path -LiteralPath $atalho -PathType Leaf)) {
+              $falhas += "missing shortcut $atalho"
+              continue
+            }
+            $alvo = $shell.CreateShortcut($atalho).TargetPath
+            Write-Output "${atalho} -> $alvo"
+            if ($alvo -ne $exe) { $falhas += "shortcut $atalho points to $alvo" }
+          }
+          if (Test-Path -LiteralPath $chave) {
+            $entrada = Get-ItemProperty -LiteralPath $chave
+            $versaoProduto = $env:VERSION -replace '-dev$', ''
+            Write-Output "HKCU entry: $($entrada.DisplayName) $($entrada.DisplayVersion) $($entrada.UninstallString)"
+            if ($entrada.DisplayName -ne 'JayFlow') { $falhas += "DisplayName is $($entrada.DisplayName)" }
+            if ($entrada.DisplayVersion -ne $versaoProduto) { $falhas += "DisplayVersion is $($entrada.DisplayVersion), expected $versaoProduto" }
+            $esperado = '"' + (Join-Path $pasta 'uninstall.exe') + '"'
+            if ($entrada.UninstallString -ne $esperado) { $falhas += "UninstallString is $($entrada.UninstallString), expected $esperado" }
+            if ($entrada.QuietUninstallString -ne "$esperado /S") { $falhas += "QuietUninstallString is $($entrada.QuietUninstallString)" }
+          } else {
+            $falhas += "missing uninstall entry $chave"
+          }
+          foreach ($chaveMaquina in $chavesMaquina) {
+            if (Test-Path -LiteralPath $chaveMaquina) { $falhas += "per-machine entry $chaveMaquina exists" }
+          }
+          if ($falhas.Count -gt 0) {
+            foreach ($f in $falhas) { Write-Output "::error::$f" }
+            exit 1
+          }
+          "### Instalação por usuário`n`n``$pasta``, atalhos do Menu Iniciar e da Área de Trabalho e ``$chave``.`n" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Output "install ok: $pasta, two shortcuts, HKCU entry, no HKLM entry"
+
+      - name: Open the installed app and wait for the shell smoke report
+        env:
+          JAYFLOW_FUMACA: ${{ runner.temp }}\fumaca.json
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $relatorio = $env:JAYFLOW_FUMACA
+          if (Test-Path -LiteralPath $relatorio) {
+            Write-Output "::error::smoke report already exists before the app runs"
+            exit 1
+          }
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\JayFlow\JayFlow.exe'
+          $inicio = Get-Date
+          $proc = Start-Process -FilePath $exe -PassThru
+          if (-not $proc.WaitForExit(120000)) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Write-Output "::error::the app did not exit within 120 s"
+            exit 1
+          }
+          $segundos = [math]::Round(((Get-Date) - $inicio).TotalSeconds, 1)
+          Write-Output "exit code $($proc.ExitCode) after $segundos s"
+          if (-not (Test-Path -LiteralPath $relatorio)) {
+            Write-Output "::error::the app exited without writing the smoke report"
+            exit 1
+          }
+          $texto = Get-Content -LiteralPath $relatorio -Raw
+          Write-Output $texto
+          "### Fumaça do JayFlow $env:VERSION`n`nSaída $($proc.ExitCode) em $segundos s.`n`n``````json`n$($texto.Trim())`n```````n" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          $r = $texto | ConvertFrom-Json
+          $falhas = @()
+          if ($r.PSObject.Properties.Name -contains 'erro') { $falhas += "erro: $($r.erro)" }
+          if ($proc.ExitCode -ne 0) { $falhas += "exit code $($proc.ExitCode)" }
+          if ($r.versao -ne $env:VERSION) { $falhas += "versao $($r.versao) differs from $env:VERSION" }
+          if ($r.app_version -ne $env:VERSION) { $falhas += "app_version $($r.app_version) differs from $env:VERSION" }
+          if ($r.casca -ne '/v3/') { $falhas += "casca $($r.casca) is not /v3/" }
+          if ($r.lugar_ligado -ne $false) { $falhas += "lugar_ligado is $($r.lugar_ligado), expected false" }
+          if ($falhas.Count -gt 0) {
+            foreach ($f in $falhas) { Write-Output "::error::$f" }
+            exit 1
+          }
+          Write-Output "smoke ok: shell /v3/ loaded, no place connected"
+
+      # Desinstalar guarda o Linux do JayFlow (DSK-43c, decisão p-7127959e).
+      # Antes de desinstalar, uma sentinela no lugar da pasta dele,
+      # %LOCALAPPDATA%\JayFlow\wsl; depois, o passo de desinstalar confere que
+      # ela ficou igual, e o passo de limpeza apaga só ela e as pastas vazias
+      # criadas aqui. Se %LOCALAPPDATA%\JayFlow já existe no runner, o passo
+      # para sem mexer em nada.
+      - name: Create the Linux folder sentinel before the uninstall
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dados = Join-Path $env:LOCALAPPDATA 'JayFlow'
+          if (Test-Path -LiteralPath $dados) {
+            Write-Output "::error::$dados already exists on this runner; the sentinel check would touch a folder it did not create"
+            exit 1
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value 'JAYFLOW_SENTINELA=criada'
+          $pastaSentinela = Join-Path $dados 'wsl\sentinela'
+          $sentinela = Join-Path $pastaSentinela 'ficou.txt'
+          New-Item -ItemType Directory -Path $pastaSentinela | Out-Null
+          Set-Content -LiteralPath $sentinela -Value $env:SENTINELA_CONTEUDO -Encoding utf8 -NoNewline
+          Write-Output "sentinel created: $sentinela"
+
+      # O desinstalador do NSIS se copia para a pasta temporária e roda de lá,
+      # e o processo aberto aqui pode sair antes do fim; por isso a espera de
+      # até 60 s pela saída da pasta, dos atalhos e da entrada em HKCU.
+      - name: Uninstall silently and check that the app is gone
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pasta = Join-Path $env:LOCALAPPDATA 'Programs\JayFlow'
+          $chave = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JayFlowJayFlow'
+          $restos = @(
+            $pasta,
+            (Join-Path ([Environment]::GetFolderPath('Programs')) 'JayFlow.lnk'),
+            (Join-Path ([Environment]::GetFolderPath('Desktop')) 'JayFlow.lnk'),
+            $chave
+          )
+          $desinstalar = (Get-ItemProperty -LiteralPath $chave).UninstallString.Trim('"')
+          if ($desinstalar -ne (Join-Path $pasta 'uninstall.exe')) {
+            Write-Output "::error::UninstallString points to $desinstalar"
+            exit 1
+          }
+          $proc = Start-Process -FilePath $desinstalar -ArgumentList '/S' -Wait -PassThru
+          Write-Output "uninstall /S exit code $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) {
+            Write-Output "::error::silent uninstall exited with $($proc.ExitCode)"
+            exit 1
+          }
+          $prazo = (Get-Date).AddSeconds(60)
+          do {
+            $ficaram = @($restos | Where-Object { Test-Path -LiteralPath $_ })
+            if ($ficaram.Count -eq 0) { break }
+            Start-Sleep -Seconds 2
+          } while ((Get-Date) -lt $prazo)
+          if ($ficaram.Count -gt 0) {
+            foreach ($resto in $ficaram) { Write-Output "::error::$resto is still there 60 s after the uninstall" }
+            $raiz = Get-Item -LiteralPath $pasta -Force -ErrorAction SilentlyContinue
+            if ($raiz -and $raiz.PSIsContainer -and -not ($raiz.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              $prefixo = $pasta + [IO.Path]::DirectorySeparatorChar
+              Get-ChildItem -LiteralPath $pasta -Force -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                $relativo = $_.FullName.Substring($prefixo.Length)
+                $tamanho = if ($_.PSIsContainer) { 0 } else { $_.Length }
+                $relativo = $relativo.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+                Write-Output "::error::resto: $relativo ($tamanho bytes)"
+              }
+            }
+            exit 1
+          }
+          $sentinela = Join-Path $env:LOCALAPPDATA 'JayFlow\wsl\sentinela\ficou.txt'
+          if (-not (Test-Path -LiteralPath $sentinela -PathType Leaf)) {
+            Write-Output "::error::the uninstall removed $sentinela; it must keep the Linux of JayFlow"
+            exit 1
+          }
+          $lido = Get-Content -LiteralPath $sentinela -Raw -Encoding utf8
+          if ($lido -ne $env:SENTINELA_CONTEUDO) {
+            Write-Output "::error::the uninstall changed $sentinela"
+            exit 1
+          }
+          "### Desinstalação`n`nPasta, atalhos e entrada em HKCU removidos. A sentinela em ``%LOCALAPPDATA%\JayFlow\wsl`` ficou igual.`n" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Output "uninstall ok: folder, shortcuts and HKCU entry removed, $sentinela kept"
+
+      - name: Remove the Linux folder sentinel
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:JAYFLOW_SENTINELA -ne 'criada') {
+            Write-Output 'no sentinel was created by this job'
+            exit 0
+          }
+          $dados = Join-Path $env:LOCALAPPDATA 'JayFlow'
+          $pastaSentinela = Join-Path $dados 'wsl\sentinela'
+          $sentinela = Join-Path $pastaSentinela 'ficou.txt'
+          if (Test-Path -LiteralPath $sentinela -PathType Leaf) {
+            Remove-Item -LiteralPath $sentinela -Force
+          }
+          # Só as pastas que o passo da sentinela criou, e só vazias.
+          foreach ($vazia in @($pastaSentinela, (Join-Path $dados 'wsl'), $dados)) {
+            $item = Get-Item -LiteralPath $vazia -Force -ErrorAction SilentlyContinue
+            if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            if (@(Get-ChildItem -LiteralPath $vazia -Force).Count -eq 0) {
+              Remove-Item -LiteralPath $vazia -Force
+            }
+          }
+          Write-Output "sentinel removed: $sentinela"
+
+      # B-1 da DSK-16c (DSK-50a): com /D= a pasta pode já ter outras coisas. O
+      # desinstalador apaga só os arquivos do JayFlow, um por um, e remove a
+      # pasta só se ela ficou vazia. Aqui a pasta tem um sentinela antes de
+      # instalar; depois de desinstalar, os arquivos do JayFlow, os atalhos e a
+      # entrada em HKCU saíram, e o sentinela e a pasta ficaram.
+      - name: Install into a folder with another file and check that the uninstall keeps it
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pasta = Join-Path $env:RUNNER_TEMP 'pasta-com-sentinela'
+          $sentinela = Join-Path $pasta 'sentinela.txt'
+          $conteudo = 'not a JayFlow file'
+          $padrao = Join-Path $env:LOCALAPPDATA 'Programs\JayFlow'
+          $chave = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\JayFlowJayFlow'
+          $atalhos = @(
+            (Join-Path ([Environment]::GetFolderPath('Programs')) 'JayFlow.lnk'),
+            (Join-Path ([Environment]::GetFolderPath('Desktop')) 'JayFlow.lnk')
+          )
+          foreach ($caminho in @($pasta, $padrao, $chave) + $atalhos) {
+            if (Test-Path -LiteralPath $caminho) {
+              Write-Output "::error::$caminho already exists before the /D= install"
+              exit 1
+            }
+          }
+          New-Item -ItemType Directory -Path $pasta | Out-Null
+          Set-Content -LiteralPath $sentinela -Value $conteudo -Encoding utf8 -NoNewline
+          $setup = Join-Path $env:RUNNER_TEMP "app\JayFlow-$env:VERSION-setup.exe"
+          # O /D= tem de ser o último argumento e vai sem aspas, como o NSIS pede.
+          $proc = Start-Process -FilePath $setup -ArgumentList "/S /D=$pasta" -Wait -PassThru
+          Write-Output "setup /S /D=$pasta exit code $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) {
+            Write-Output "::error::silent install into $pasta exited with $($proc.ExitCode)"
+            exit 1
+          }
+          $exe = Join-Path $pasta 'JayFlow.exe'
+          $desinstalador = Join-Path $pasta 'uninstall.exe'
+          $falhas = @()
+          foreach ($arquivo in @($exe, $desinstalador)) {
+            if (-not (Test-Path -LiteralPath $arquivo -PathType Leaf)) { $falhas += "missing $arquivo" }
+          }
+          if (Test-Path -LiteralPath $padrao) { $falhas += "the /D= install also created $padrao" }
+          $desinstalar = $null
+          if (Test-Path -LiteralPath $chave) {
+            $desinstalar = (Get-ItemProperty -LiteralPath $chave).UninstallString.Trim('"')
+            if ($desinstalar -ne $desinstalador) { $falhas += "UninstallString points to $desinstalar, expected $desinstalador" }
+          } else {
+            $falhas += "missing uninstall entry $chave"
+          }
+          if ($falhas.Count -gt 0) {
+            foreach ($f in $falhas) { Write-Output "::error::$f" }
+            exit 1
+          }
+          Write-Output "install ok: $exe and $desinstalador next to $sentinela"
+
+          $proc = Start-Process -FilePath $desinstalar -ArgumentList '/S' -Wait -PassThru
+          Write-Output "uninstall /S exit code $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) {
+            Write-Output "::error::silent uninstall from $pasta exited with $($proc.ExitCode)"
+            exit 1
+          }
+          $restos = @($exe, $desinstalador, $chave) + $atalhos
+          $prazo = (Get-Date).AddSeconds(60)
+          do {
+            $ficaram = @($restos | Where-Object { Test-Path -LiteralPath $_ })
+            if ($ficaram.Count -eq 0) { break }
+            Start-Sleep -Seconds 2
+          } while ((Get-Date) -lt $prazo)
+          foreach ($resto in $ficaram) { $falhas += "$resto is still there 60 s after the uninstall" }
+          if (-not (Test-Path -LiteralPath $pasta -PathType Container)) {
+            $falhas += "the uninstall removed $pasta, which still had a file that is not JayFlow's"
+          } elseif (-not (Test-Path -LiteralPath $sentinela -PathType Leaf)) {
+            $falhas += "the uninstall removed $sentinela"
+          } else {
+            $lido = Get-Content -LiteralPath $sentinela -Raw -Encoding utf8
+            if ($lido -ne $conteudo) { $falhas += "$sentinela changed: $lido" }
+            $nomes = @(Get-ChildItem -LiteralPath $pasta -Force | ForEach-Object { $_.Name })
+            Write-Output "left in ${pasta}: $($nomes -join ', ')"
+            if (($nomes.Count -ne 1) -or ($nomes[0] -ne 'sentinela.txt')) {
+              $falhas += "$pasta has $($nomes -join ', '), expected only sentinela.txt"
+            }
+          }
+          if ($falhas.Count -gt 0) {
+            foreach ($f in $falhas) { Write-Output "::error::$f" }
+            exit 1
+          }
+          "### Desinstalação com /D=`n`nOs arquivos do JayFlow, os atalhos e a entrada em HKCU saíram; ``sentinela.txt`` e a pasta ficaram.`n" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Output "uninstall ok: JayFlow files removed, $sentinela and $pasta kept"
+
+  # DSK-54: prova com token médio de um usuário fora de Administradores.
+  # Senha só na criação; tarefa e perfil removidos mesmo se houver erro.
+  fumaca-usuario-comum:
+    needs: [fonte, windows]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      VERSION: ${{ needs.fonte.outputs.version }}
+      USUARIO_COMUM: JayFlow-Fumaca
+      TAREFA_COMUM: JayFlow-Fumaca-UsuarioComum
+    steps:
+      # O fonte privado, pela deploy key só leitura, no commit do FONTE da tag.
+      - name: Check out the source at the pinned commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.fonte.outputs.source_sha }}
+          ssh-key: ${{ secrets.JAYFLOW_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Refuse any other source commit
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.fonte.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$EXPECTED_SOURCE_SHA" ]; then
+            echo "::error::the checked-out source is not the commit pinned by FONTE"
+            exit 1
+          fi
+
+      - name: Validate the version input
+        shell: bash
+        run: scripts/validate-version.sh "$VERSION"
+
+      - name: Download the Windows app
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist-windows
+          path: ${{ runner.temp }}/fumaca-usuario-comum-bin
+
+      - name: Create the standard user and its task
+        id: usuario
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = Join-Path $env:RUNNER_TEMP 'fumaca-usuario-comum-bin'
+          $saida = Join-Path $env:RUNNER_TEMP 'fumaca-usuario-comum'
+          $upload = Join-Path $env:RUNNER_TEMP 'fumaca-usuario-comum-upload'
+          New-Item -ItemType Directory -Path $upload | Out-Null
+          $runner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          icacls $upload /inheritance:r /grant:r "*${runner}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw 'ACL da pasta de upload falhou' }
+          Copy-Item -LiteralPath 'scripts/desktop-usuario-comum/tarefa.ps1' -Destination $bin
+          Copy-Item -LiteralPath 'scripts/desktop-usuario-comum/iniciar.ps1' -Destination $bin
+          New-Item -ItemType Directory -Path $saida | Out-Null
+          $arquivos = @(
+            (Join-Path $bin 'tarefa.ps1'),
+            (Join-Path $bin 'iniciar.ps1'),
+            'scripts/desktop-usuario-comum/executar.ps1',
+            'scripts/desktop-usuario-comum/limpar.ps1'
+          )
+          $sintaxeInvalida = $false
+          foreach ($caminho in $arquivos) {
+            $erros = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($caminho, [ref]$null, [ref]$erros)
+            foreach ($erro in $erros) {
+              Write-Output ('::error::{0}:{1}:{2}: {3}' -f $caminho, $erro.Extent.StartLineNumber, $erro.Extent.StartColumnNumber, $erro.Message)
+            }
+            Write-Output "Parser PowerShell: $caminho ($($erros.Count) erros)"
+            if ($erros.Count -gt 0) { $sintaxeInvalida = $true }
+          }
+          if ($sintaxeInvalida) { throw 'scripts PowerShell com erro de sintaxe' }
+          $bytes = [byte[]]::new(32)
+          [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+          $senha = 'Jf9!' + [Convert]::ToBase64String($bytes)
+          Write-Output "::add-mask::$senha"
+          try {
+            $usuario = New-LocalUser -Name $env:USUARIO_COMUM -Password (ConvertTo-SecureString -String $senha -AsPlainText -Force) -PasswordNeverExpires -AccountNeverExpires -Description 'Fumaca desktop (DSK-54)'
+            $sid = $usuario.SID.Value
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sid=$sid"
+            if (-not (Get-LocalGroupMember -SID 'S-1-5-32-545' | Where-Object { $_.SID.Value -eq $sid })) {
+              Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $usuario
+            }
+            if (Get-LocalGroupMember -SID 'S-1-5-32-544' | Where-Object { $_.SID.Value -eq $sid }) {
+              throw 'usuário comum pertence a Administradores'
+            }
+            # Sem /T: os arquivos já copiados mantêm a herança e recebem RX da pasta.
+            # O config.json, criado depois, também herda essa permissão.
+            icacls $bin /inheritance:r /grant:r "*${runner}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)RX" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'ACL dos binários falhou' }
+            icacls $saida /inheritance:r /grant:r "*${runner}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*${sid}:(OI)(CI)M" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'ACL da saída falhou' }
+            [ordered]@{ sid = $sid; versao = $env:VERSION; saida = $saida } |
+              ConvertTo-Json | Set-Content -LiteralPath (Join-Path $bin 'config.json') -Encoding utf8
+            $leituraExecucao = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+            foreach ($caminho in @((Join-Path $bin 'tarefa.ps1'), (Join-Path $bin 'iniciar.ps1'), (Join-Path $bin 'config.json'))) {
+              $entradas = @((Get-Acl -LiteralPath $caminho).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object {
+                $_.IdentityReference.Value -eq $sid -and
+                ($_.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0
+              })
+              $permitido = [Security.AccessControl.FileSystemRights]0
+              $negado = [Security.AccessControl.FileSystemRights]0
+              foreach ($entrada in $entradas) {
+                Write-Output ('ACL {0}: SID={1} tipo={2} direitos={3} herdada={4}' -f $caminho, $sid, $entrada.AccessControlType, $entrada.FileSystemRights, $entrada.IsInherited)
+                if ($entrada.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow) {
+                  $permitido = $permitido -bor $entrada.FileSystemRights
+                } else {
+                  $negado = $negado -bor $entrada.FileSystemRights
+                }
+              }
+              if (($permitido -band $leituraExecucao) -ne $leituraExecucao -or ($negado -band $leituraExecucao) -ne 0) {
+                Write-Output "::error::leitura e execução ausentes na ACL do SID $sid em $caminho"
+                throw 'ACL sem leitura e execução para o usuário comum'
+              }
+            }
+            ./scripts/wsl-usuario-comum/direito-lote.ps1 -Sid $sid
+            $acao = New-ScheduledTaskAction -Execute (Get-Command pwsh).Source -Argument ('-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f (Join-Path $bin 'iniciar.ps1')) -WorkingDirectory $saida
+            $config = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 9) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+            $config.RunOnlyIfIdle = $false
+            $config.RunOnlyIfNetworkAvailable = $false
+            $config.IdleSettings.StopOnIdleEnd = $false
+            $null = Register-ScheduledTask -TaskName $env:TAREFA_COMUM -Action $acao -Settings $config -User "$env:COMPUTERNAME\$env:USUARIO_COMUM" -Password $senha -RunLevel Limited -Force
+          } catch {
+            # Não publica o erro da API que recebeu a credencial.
+            throw 'não foi possível criar o usuário comum ou registrar sua tarefa'
+          } finally {
+            Remove-Variable -Name senha
+          }
+
+      - name: Run the installer smoke as the standard user
+        env:
+          SID_COMUM: ${{ steps.usuario.outputs.sid }}
+        run: ./scripts/desktop-usuario-comum/executar.ps1 -Sid $env:SID_COMUM
+
+      - name: Remove the standard user, task and profile
+        if: always()
+        env:
+          SID_COMUM: ${{ steps.usuario.outputs.sid }}
+        run: ./scripts/desktop-usuario-comum/limpar.ps1 -Sid $env:SID_COMUM
+
+      - name: Prepare safe standard-user smoke artifacts
+        if: always()
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $saida = Join-Path $env:RUNNER_TEMP 'fumaca-usuario-comum'
+          $upload = Join-Path $env:RUNNER_TEMP 'fumaca-usuario-comum-upload'
+          $pasta = Get-Item -LiteralPath $saida -Force
+          if (($pasta.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+              ($pasta.Attributes -band [IO.FileAttributes]::Directory) -eq 0) {
+            throw 'pasta de saída não é diretório comum'
+          }
+          foreach ($nome in @('fumaca-usuario-comum.json', 'erro-tarefa.txt', 'tarefa-saida.txt')) {
+            $origem = Join-Path $saida $nome
+            if (-not (Test-Path -LiteralPath $origem)) { continue }
+            $arquivo = Get-Item -LiteralPath $origem -Force
+            if (($arquivo.Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory)) -ne 0 -or
+                $arquivo.Length -gt 1MB) {
+              Write-Warning "artefato recusado: $nome não é arquivo comum de até 1 MiB"
+              continue
+            }
+            Copy-Item -LiteralPath $origem -Destination (Join-Path $upload $nome)
+          }
+
+      - name: Upload the standard-user smoke report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fumaca-usuario-comum-${{ needs.fonte.outputs.version }}
+          path: |
+            ${{ runner.temp }}/fumaca-usuario-comum-upload/fumaca-usuario-comum.json
+            ${{ runner.temp }}/fumaca-usuario-comum-upload/erro-tarefa.txt
+            ${{ runner.temp }}/fumaca-usuario-comum-upload/tarefa-eventos.txt
+            ${{ runner.temp }}/fumaca-usuario-comum-upload/tarefa-saida.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  # Sem assinatura nem notarização: o Gatekeeper bloqueia o .app (abrir pelo
+  # menu de contexto ou tirar a quarentena). Só para teste interno.
+  macos:
+    needs: fonte
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.fonte.outputs.version }}
+      KEY_STAMP: ${{ needs.fonte.outputs.key_stamp }}
+      APP_STAMP: ${{ needs.fonte.outputs.app_stamp }}
+    steps:
+      # O fonte privado, pela deploy key só leitura, no commit do FONTE da tag.
+      - name: Check out the source at the pinned commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.fonte.outputs.source_sha }}
+          ssh-key: ${{ secrets.JAYFLOW_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Refuse any other source commit
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.fonte.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$EXPECTED_SOURCE_SHA" ]; then
+            echo "::error::the checked-out source is not the commit pinned by FONTE"
+            exit 1
+          fi
+
+      - name: Validate the version input
+        run: scripts/validate-version.sh "$VERSION"
+
+      - name: Record the source identity
+        run: |
+          set -euo pipefail
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::checkout HEAD is not a 40-character commit SHA"
+            exit 1
+          fi
+          printf 'SOURCE_SHA=%s\n' "$SOURCE_SHA" >> "$GITHUB_ENV"
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      - name: Install Wails v2.14.0
+        run: |
+          set -euo pipefail
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.14.0
+          printf '%s\n' "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      # Os mesmos daemons linux/amd64 e linux/arm64 do job Windows: o lado
+      # servidor é Linux.
+      - name: Build the embedded Linux daemons
+        run: |
+          set -euo pipefail
+          mkdir -p cmd/jayflow/embedded
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP}" \
+            -o cmd/jayflow/embedded/jayflowd ./cmd/jayflowd
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
+            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP}" \
+            -o cmd/jayflow/embedded/jayflowd-linux-arm64 ./cmd/jayflowd
+          shasum -a 256 cmd/jayflow/embedded/jayflowd cmd/jayflow/embedded/jayflowd-linux-arm64
+
+      - name: Stamp wails.json
+        working-directory: cmd/jayflow
+        run: |
+          set -euo pipefail
+          node - "$VERSION" "$SOURCE_SHA" <<'NODE'
+          const fs = require('node:fs');
+          const version = process.argv[2];
+          const sourceSHA = process.argv[3];
+          const match = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-dev)?$/.exec(version);
+          if (!match || match.slice(1, 4).some((value) => Number(value) > 65535)) {
+            throw new Error('version is outside the X.Y.Z bounds');
+          }
+          if (!/^[0-9a-f]{40}$/.test(sourceSHA)) {
+            throw new Error('source SHA must be a lowercase 40-character commit SHA');
+          }
+          const path = 'wails.json';
+          const config = JSON.parse(fs.readFileSync(path, 'utf8'));
+          if (!config.info || typeof config.info !== 'object') {
+            throw new Error('wails.json has no info object');
+          }
+          config.info.productVersion = `${match[1]}.${match[2]}.${match[3]}`;
+          config.info.comments = `source_sha=${sourceSHA}`;
+          fs.writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
+          NODE
+
+      # Fora do macOS o Wails avisa e sai com 0 sem gerar nada (DSK-01, seção
+      # 3); por isso a conferência do .app logo depois.
+      - name: Build the universal macOS app
+        working-directory: cmd/jayflow
+        run: |
+          set -euo pipefail
+          rm -rf -- build/bin
+          wails build -platform darwin/universal -trimpath \
+            -ldflags "-X main.DaemonVersion=${VERSION} -X main.AppVersion=${VERSION} ${APP_STAMP}"
+          if [ ! -d build/bin/JayFlow.app ]; then
+            echo "::error::wails build did not produce cmd/jayflow/build/bin/JayFlow.app"
+            ls -la build/bin || true
+            exit 1
+          fi
+
+      - name: Zip the unsigned macOS app
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dist"
+          mkdir -p "$out"
+          ditto -c -k --keepParent cmd/jayflow/build/bin/JayFlow.app "$out/JayFlow-${VERSION}-macos-universal.zip"
+          (cd "$out" && shasum -a 256 "JayFlow-${VERSION}-macos-universal.zip" > SHA256SUMS && cat SHA256SUMS)
+          {
+            echo "## JayFlow ${VERSION} para macOS universal"
+            echo
+            echo "**Não assinado nem notarizado.** O Gatekeeper bloqueia; é só para teste interno."
+            echo
+            echo "Fonte: \`${SOURCE_SHA}\`."
+            echo
+            echo '```'
+            cat "$out/SHA256SUMS"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the macOS app
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jayflow-macos-universal
+          path: |
+            ${{ runner.temp }}/dist/JayFlow-${{ needs.fonte.outputs.version }}-macos-universal.zip
+            ${{ runner.temp }}/dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # O gateway da V3 (jayflow-web), estático, para o linux-latest.json e o
+  # manifesto v2, com a receita do scripts/release/build-linux-app.sh e duas
+  # rodadas com cmp. Os daemons linux saem do job windows: são os mesmos
+  # bytes que o app embute.
+  linux:
+    needs: fonte
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.fonte.outputs.version }}
+      KEY_STAMP: ${{ needs.fonte.outputs.key_stamp }}
+    steps:
+      # O fonte privado, pela deploy key só leitura, no commit do FONTE da tag.
+      - name: Check out the source at the pinned commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.fonte.outputs.source_sha }}
+          ssh-key: ${{ secrets.JAYFLOW_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - name: Refuse any other source commit
+        env:
+          EXPECTED_SOURCE_SHA: ${{ needs.fonte.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$EXPECTED_SOURCE_SHA" ]; then
+            echo "::error::the checked-out source is not the commit pinned by FONTE"
+            exit 1
+          fi
+
+      - name: Validate the version input
+        run: scripts/validate-version.sh "$VERSION"
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build the gateway twice
+        env:
+          SOURCE_SHA: ${{ needs.fonte.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dist"
+          first="$RUNNER_TEMP/first-gateway-build"
+          mkdir -p "$out" "$first"
+          build_gateway() {
+            CGO_ENABLED=0 GOOS=linux GOARCH="$1" go build -trimpath -buildvcs=false \
+              -ldflags "-s -w -X main.Version=${VERSION} -X main.SourceSHA=${SOURCE_SHA} ${KEY_STAMP}" \
+              -o "$2/jayflow-web-${VERSION}-linux-$1" ./cmd/jayflow-web
+          }
+          for arch in amd64 arm64; do
+            build_gateway "$arch" "$first"
+            build_gateway "$arch" "$out"
+            if ! cmp "$first/jayflow-web-${VERSION}-linux-$arch" "$out/jayflow-web-${VERSION}-linux-$arch"; then
+              echo "::error::the $arch gateway build is not byte-for-byte reproducible"
+              exit 1
+            fi
+          done
+          "$out/jayflow-web-${VERSION}-linux-amd64" version --json > "$RUNNER_TEMP/gateway-version.json"
+          python3 - "$RUNNER_TEMP/gateway-version.json" <<'PY'
+          import json, os, sys
+          v = json.load(open(sys.argv[1]))
+          if v.get("version") != os.environ["VERSION"] or v.get("source_sha") != os.environ["SOURCE_SHA"]:
+              print("::error::the amd64 gateway version or source differs from the release")
+              sys.exit(1)
+          PY
+          (cd "$out" && sha256sum "jayflow-web-${VERSION}-linux-amd64" "jayflow-web-${VERSION}-linux-arm64" > SHA256SUMS-gateway && cat SHA256SUMS-gateway)
+
+      - name: Upload the gateway
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-linux
+          path: |
+            ${{ runner.temp }}/dist/jayflow-web-${{ needs.fonte.outputs.version }}-linux-amd64
+            ${{ runner.temp }}/dist/jayflow-web-${{ needs.fonte.outputs.version }}-linux-arm64
+            ${{ runner.temp }}/dist/SHA256SUMS-gateway
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  # Assina e publica. Só aqui existe a chave privada: no Environment
+  # release-v3 (revisor obrigatório, só tags v3.*), depois do build e das
+  # fumaças. A chave precisa derivar a pública da variável antes de assinar.
+  sign_publish:
+    needs: [fonte, windows, linux, fumaca, fumaca-usuario-comum]
+    if: startsWith(github.ref, 'refs/tags/v3.')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release-v3
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.fonte.outputs.version }}
+      CANAL: ${{ needs.fonte.outputs.canal }}
+      SOURCE_SHA: ${{ needs.fonte.outputs.source_sha }}
+    steps:
+      - name: Check out the source at the pinned commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.fonte.outputs.source_sha }}
+          ssh-key: ${{ secrets.JAYFLOW_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: source
+
+      - name: Refuse any other source commit
+        run: |
+          set -euo pipefail
+          if [ "$(git -C source rev-parse HEAD)" != "$SOURCE_SHA" ]; then
+            echo "::error::the checked-out source is not the commit pinned by FONTE"
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: source/go.mod
+          cache: false
+
+      - name: Download the release files
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+
+      - name: Build the signtool
+        run: |
+          set -euo pipefail
+          (cd source && go build -trimpath -o "$RUNNER_TEMP/signtool" ./internal/updater/signtool)
+
+      - name: Derive and verify the release public key
+        env:
+          JAYFLOW_RELEASE_PRIVATE_KEY: ${{ secrets.JAYFLOW_RELEASE_PRIVATE_KEY }}
+          EXPECTED_PUBLIC_KEY: ${{ vars.JAYFLOW_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          PUBLIC_KEY="$("$RUNNER_TEMP/signtool" -pubkey)"
+          if [ -z "$EXPECTED_PUBLIC_KEY" ] || [ "$PUBLIC_KEY" != "$EXPECTED_PUBLIC_KEY" ]; then
+            echo "::error::the signing key does not derive the configured public key"
+            exit 1
+          fi
+
+      - name: Sign the v1 and the v2 manifests
+        env:
+          JAYFLOW_RELEASE_PRIVATE_KEY: ${{ secrets.JAYFLOW_RELEASE_PRIVATE_KEY }}
+          SIGNTOOL: ${{ runner.temp }}/signtool
+        run: |
+          set -euo pipefail
+          CANAL="$CANAL" bash source/scripts/release/gerar-manifestos.sh "$VERSION" dist "$REPO"
+          for f in manifesto-v2.json latest.json linux-latest.json; do
+            if [ ! -f "dist/$f" ]; then
+              echo "::error::the signer did not write $f"
+              exit 1
+            fi
+          done
+
+      # O release nasce rascunho; os binários sobem primeiro e os manifestos
+      # por último, e só então ele aparece. O estável vira o latest; o de
+      # testes é pré-lançamento, nunca latest, e o manifesto dele também vai
+      # para o release fixo canal-testes, a URL do app de testes.
+      - name: Publish the draft, manifests last
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          printf 'Fonte: `%s@%s`. Canal: %s.\n' "$SOURCE_REPO" "$SOURCE_SHA" "$CANAL" > "$RUNNER_TEMP/notas.md"
+          if [ "$CANAL" = estavel ]; then
+            gh release create "$TAG" -R "$REPO" --verify-tag --draft --title "JayFlow $VERSION" --notes-file "$RUNNER_TEMP/notas.md"
+          else
+            gh release create "$TAG" -R "$REPO" --verify-tag --draft --prerelease --latest=false --title "JayFlow $VERSION (testes)" --notes-file "$RUNNER_TEMP/notas.md"
+          fi
+          find dist -maxdepth 1 -type f ! -name manifesto-v2.json ! -name latest.json ! -name linux-latest.json -print0 |
+            xargs -0 gh release upload "$TAG" -R "$REPO"
+          gh release upload "$TAG" -R "$REPO" dist/latest.json dist/linux-latest.json
+          gh release upload "$TAG" -R "$REPO" dist/manifesto-v2.json
+          if [ "$CANAL" = estavel ]; then
+            gh release edit "$TAG" -R "$REPO" --draft=false --latest
+          else
+            gh release edit "$TAG" -R "$REPO" --draft=false --prerelease --latest=false
+            if ! gh release view canal-testes -R "$REPO" >/dev/null 2>&1; then
+              gh release create canal-testes -R "$REPO" --prerelease --latest=false --title "Canal de testes" --notes "Manifesto do canal de testes; os arquivos ficam no release de cada versão."
+            fi
+            gh release upload canal-testes -R "$REPO" --clobber dist/linux-latest.json
+            gh release upload canal-testes -R "$REPO" --clobber dist/manifesto-v2.json
+          fi
+          {
+            echo "## Publicado: $TAG, canal $CANAL"
+            echo
+            echo '```'
+            (cd dist && sha256sum -- *)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
