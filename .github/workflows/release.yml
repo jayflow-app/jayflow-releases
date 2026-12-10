@@ -892,6 +892,105 @@ jobs:
             Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           Write-Output "uninstall ok: JayFlow files removed, $sentinela and $pasta kept"
 
+      # DSK-262: o modo do desinstalador que apaga o Linux do JayFlow (DSK-226),
+      # com os argumentos do project.nsi, no app reinstalado e sem distro. O
+      # runner não responde à pergunta Sim, Não ou Cancelar: aqui roda o que o
+      # Sim chama. A pasta wsl nasce com a permissão protegida que o app cria
+      # (só o usuário, sem herança); com outra, o app não a apaga. Quem apaga é
+      # só o app: o passo não remove nada.
+      - name: Run the uninstaller erase mode and check that only the Linux folder goes
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dados = Join-Path $env:LOCALAPPDATA 'JayFlow'
+          $linux = Join-Path $dados 'wsl'
+          $dentro = Join-Path $linux 'sentinela\apagar.txt'
+          $fora = Join-Path $dados 'fica-fora.txt'
+          $perfil = Join-Path $env:USERPROFILE 'jayflow-fumaca-fica.txt'
+          foreach ($caminho in @($dados, $perfil)) {
+            if (Test-Path -LiteralPath $caminho) {
+              Write-Output "::error::$caminho already exists; this step would touch something it did not create"
+              exit 1
+            }
+          }
+          $distros = @(Get-ChildItem -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss' -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.GetValue('DistributionName') })
+          Write-Output "distros registered for this user: $($distros.Count)"
+          if ($distros -contains 'JayFlow') {
+            Write-Output "::error::this runner has a distro named JayFlow; the erase mode would destroy it"
+            exit 1
+          }
+
+          $setup = Join-Path $env:RUNNER_TEMP "app\JayFlow-$env:VERSION-setup.exe"
+          $proc = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          Write-Output "setup /S exit code $($proc.ExitCode)"
+          $exe = Join-Path $env:LOCALAPPDATA 'Programs\JayFlow\JayFlow.exe'
+          if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            Write-Output "::error::reinstall failed: exit code $($proc.ExitCode), $exe expected"
+            exit 1
+          }
+
+          New-Item -ItemType Directory -Path $dados | Out-Null
+          $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $permissao = [Security.AccessControl.DirectorySecurity]::new()
+          $permissao.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;OICI;FA;;;${sid})")
+          [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($linux), $permissao)
+          Write-Output "$linux created: $((Get-Acl -LiteralPath $linux).Sddl)"
+          New-Item -ItemType Directory -Path (Split-Path -Parent $dentro) | Out-Null
+          foreach ($arquivo in @($dentro, $fora, $perfil)) {
+            Set-Content -LiteralPath $arquivo -Value $env:SENTINELA_CONTEUDO -Encoding utf8 -NoNewline
+            Write-Output "sentinel created: $arquivo"
+          }
+
+          function Invoke-Modo([string]$argumentos) {
+            $p = Start-Process -FilePath $exe -ArgumentList $argumentos -PassThru
+            $null = $p.Handle # sem isto o ExitCode pode vir vazio
+            if (-not $p.WaitForExit(60000)) {
+              Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+              Write-Host "::error::JayFlow.exe $argumentos did not exit within 60 s"
+              exit 1
+            }
+            Write-Host "JayFlow.exe $argumentos -> exit code $($p.ExitCode)"
+            return $p.ExitCode
+          }
+          $conferir = {
+            param([string[]]$ficam)
+            foreach ($arquivo in $ficam) {
+              if (-not (Test-Path -LiteralPath $arquivo -PathType Leaf)) { "missing $arquivo" }
+              elseif ((Get-Content -LiteralPath $arquivo -Raw -Encoding utf8) -ne $env:SENTINELA_CONTEUDO) { "changed $arquivo" }
+            }
+            if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { "missing $exe" }
+          }
+          $confirmado = '--apagar-linux --confirmo apagar'
+          $falhas = @()
+
+          # A palavra errada é recusada (2) e nada some.
+          $codigo = Invoke-Modo '--apagar-linux --confirmo Apagar'
+          if ($codigo -ne 2) { $falhas += "wrong word exited with $codigo, expected 2" }
+          $falhas += @(& $conferir @($dentro, $fora, $perfil))
+
+          # Com a palavra, só a pasta do Linux sai. 1 falhou, 2 recusou, 3 a pasta ficou.
+          $codigo = Invoke-Modo $confirmado
+          if ($codigo -ne 0) { $falhas += "erase exited with $codigo, expected 0" }
+          if (Test-Path -LiteralPath $linux) { $falhas += "$linux is still there after the erase" }
+          $falhas += @(& $conferir @($fora, $perfil))
+
+          # Sem distro e já sem a pasta: sai limpo.
+          $codigo = Invoke-Modo $confirmado
+          if ($codigo -ne 0) { $falhas += "erase with no folder exited with $codigo, expected 0" }
+          if (Test-Path -LiteralPath $linux) { $falhas += "$linux came back after the second erase" }
+          $falhas += @(& $conferir @($fora, $perfil))
+
+          if ($falhas.Count -gt 0) {
+            foreach ($f in $falhas) { Write-Output "::error::$f" }
+            exit 1
+          }
+          $ficaram = @(Get-ChildItem -LiteralPath $dados -Force | ForEach-Object { $_.Name })
+          Write-Output "left in ${dados}: $($ficaram -join ', ')"
+          "### Modo que apaga o Linux do JayFlow`n`nSem distro: palavra errada recusada (2); com a palavra, saída 0 e só ``%LOCALAPPDATA%\JayFlow\wsl`` saiu; de novo, saída 0. As sentinelas de fora e o app ficaram.`n" |
+            Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Output "erase mode ok: only $linux removed, $fora and $perfil kept"
+
   # DSK-54: prova com token médio de um usuário fora de Administradores.
   # Senha só na criação; tarefa e perfil removidos mesmo se houver erro.
   fumaca-usuario-comum:
@@ -1219,14 +1318,12 @@ jobs:
           retention-days: 1
           compression-level: 0
 
-  # O gateway da V3 (jayflow-web), estático, para o linux-latest.json e o
-  # manifesto v2, com a receita do scripts/release/build-linux-app.sh e duas
-  # rodadas com cmp. Os daemons linux saem do job windows: são os mesmos
-  # bytes que o app embute.
+  # O app Linux amd64 e os gateways amd64 e arm64. Os daemons do release
+  # vêm do job Windows, com a mesma versão e chave dos embutidos no app.
   linux:
     needs: fonte
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
@@ -1292,11 +1389,33 @@ jobs:
           PY
           (cd "$out" && sha256sum "jayflow-web-${VERSION}-linux-amd64" "jayflow-web-${VERSION}-linux-arm64" > SHA256SUMS-gateway && cat SHA256SUMS-gateway)
 
-      - name: Upload the gateway
+      - name: Install Linux desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gcc libc6-dev pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Build the Linux app twice
+        env:
+          JAYFLOW_KEY_STAMP: ${{ needs.fonte.outputs.key_stamp }}
+          JAYFLOW_APP_STAMP: ${{ needs.fonte.outputs.app_stamp }}
+        run: |
+          set -euo pipefail
+          first="$RUNNER_TEMP/first-app-build"
+          out="$RUNNER_TEMP/dist"
+          app="JayFlow-$VERSION-linux-amd64"
+          scripts/release/build-linux-app.sh --app-only "$VERSION" "$first"
+          scripts/release/build-linux-app.sh --app-only "$VERSION" "$out"
+          cmp "$first/$app" "$out/$app"
+          (cd "$out" && sha256sum "$app" > SHA256SUMS-app-linux)
+
+      - name: Upload the Linux app and gateways
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist-linux
           path: |
+            ${{ runner.temp }}/dist/JayFlow-${{ needs.fonte.outputs.version }}-linux-amd64
+            ${{ runner.temp }}/dist/SHA256SUMS-app-linux
             ${{ runner.temp }}/dist/jayflow-web-${{ needs.fonte.outputs.version }}-linux-amd64
             ${{ runner.temp }}/dist/jayflow-web-${{ needs.fonte.outputs.version }}-linux-arm64
             ${{ runner.temp }}/dist/SHA256SUMS-gateway
