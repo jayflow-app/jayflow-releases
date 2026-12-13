@@ -23,11 +23,22 @@ name: Release V3
 #
 # Só o sign_publish vê a chave privada: no Environment release-v3, com revisor
 # obrigatório, e só a partir de tag v3.*. Os manifestos sobem por último.
+#
+# O app do Mac é assinado e notarizado no job macos, com os segredos da Apple
+# no Environment release-v3-mac, restrito às tags v3.* (DSK-266). Para publicar
+# sem o Mac: no Run workflow, marque pular_mac; no push de tag, que não tem
+# entradas, ponha antes a variável JAYFLOW_PULAR_MAC=1 no repositório e tire-a
+# depois. O job macos que falha segura o release.
 
 on:
   push:
     tags: ['v3.*', '!v3.*-dev']
   workflow_dispatch:
+    inputs:
+      pular_mac:
+        description: Publicar sem o app do Mac
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -1172,18 +1183,24 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Sem assinatura nem notarização: o Gatekeeper bloqueia o .app (abrir pelo
-  # menu de contexto ou tirar a quarentena). Só para teste interno.
+  # O app universal assinado com Developer ID, notarizado e grampeado
+  # (DSK-266). Os segredos da Apple só aparecem no env dos passos que os usam,
+  # depois do build, e o keychain temporário é apagado mesmo se algo falhar.
+  # O rótulo é fixo: o timeout-minutes não conta o tempo na fila do runner.
   macos:
     needs: fonte
-    runs-on: macos-latest
-    timeout-minutes: 30
+    if: ${{ !inputs.pular_mac && vars.JAYFLOW_PULAR_MAC != '1' }}
+    runs-on: macos-15
+    timeout-minutes: 60
+    environment: release-v3-mac
     permissions:
       contents: read
     env:
       VERSION: ${{ needs.fonte.outputs.version }}
       KEY_STAMP: ${{ needs.fonte.outputs.key_stamp }}
       APP_STAMP: ${{ needs.fonte.outputs.app_stamp }}
+      # O time da conta Apple; é público em todo app assinado.
+      APPLE_TEAM_ID: R8XGL3DPQL
     steps:
       # O fonte privado, pela deploy key só leitura, no commit do FONTE da tag.
       - name: Check out the source at the pinned commit
@@ -1288,32 +1305,145 @@ jobs:
             exit 1
           fi
 
-      - name: Zip the unsigned macOS app
+      - name: Import the Developer ID certificate into a temporary keychain
+        env:
+          MAC_CERT_P12_BASE64: ${{ secrets.MAC_CERT_P12_BASE64 }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/dist"
-          mkdir -p "$out"
-          ditto -c -k --keepParent cmd/jayflow/build/bin/JayFlow.app "$out/JayFlow-${VERSION}-macos-universal.zip"
-          (cd "$out" && shasum -a 256 "JayFlow-${VERSION}-macos-universal.zip" > SHA256SUMS && cat SHA256SUMS)
+          for nome in MAC_CERT_P12_BASE64 MAC_CERT_PASSWORD; do
+            if [ -z "${!nome:-}" ]; then
+              echo "::error::the secret $nome is empty: register it in the release-v3-mac environment or skip the Mac"
+              exit 1
+            fi
+          done
+          umask 077
+          chaveiro="$RUNNER_TEMP/jayflow-assinatura.keychain-db"
+          certificado="$RUNNER_TEMP/jayflow-certificado.p12"
+          senha="$(openssl rand -hex 24)"
+          echo "::add-mask::$senha"
+          printf '%s' "$MAC_CERT_P12_BASE64" | base64 --decode > "$certificado"
+          security create-keychain -p "$senha" "$chaveiro"
+          security set-keychain-settings -lut 3600 "$chaveiro"
+          security unlock-keychain -p "$senha" "$chaveiro"
+          security import "$certificado" -f pkcs12 -k "$chaveiro" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f -- "$certificado"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$senha" "$chaveiro" > /dev/null
+          # O codesign só acha a identidade num keychain da lista de busca. Os
+          # caminhos dos que já estão lá não têm espaço no runner.
+          atuais="$(security list-keychains -d user | tr -d '"')"
+          security list-keychains -d user -s "$chaveiro" $atuais
+
+      # Os daemons embutidos são dados dentro do binário, não código do pacote:
+      # basta assinar o .app. O nome do dono do certificado não vai para o log.
+      - name: Sign the macOS app with the hardened runtime
+        run: |
+          set -euo pipefail
+          chaveiro="$RUNNER_TEMP/jayflow-assinatura.keychain-db"
+          app=cmd/jayflow/build/bin/JayFlow.app
+          identidade="$(security find-identity -v -p codesigning "$chaveiro" |
+            awk -v time="($APPLE_TEAM_ID)\"" '/"Developer ID Application: / && index($0, time) { print $2 }')"
+          if [[ ! "$identidade" =~ ^[0-9A-F]{40}$ ]]; then
+            echo "::error::the certificate must hold exactly one Developer ID Application identity of team $APPLE_TEAM_ID"
+            exit 1
+          fi
+          codesign --force --options runtime --timestamp \
+            --entitlements cmd/jayflow/build/darwin/entitlements.plist \
+            --keychain "$chaveiro" --sign "$identidade" "$app"
+          laudo="$RUNNER_TEMP/jayflow-assinatura.txt"
+          codesign -dv --verbose=4 "$app" 2>&1 | sed '/^Authority=/d' > "$laudo"
+          grep -E '^(Identifier|CodeDirectory|TeamIdentifier|Timestamp)' "$laudo"
+          if ! grep -qx "TeamIdentifier=$APPLE_TEAM_ID" "$laudo"; then
+            echo "::error::the signed app does not carry team $APPLE_TEAM_ID"
+            exit 1
+          fi
+
+      # O notarytool pode sair com 0 sem a Apple aceitar: vale o status. O zip
+      # que se publica é feito de novo, com o tíquete já grampeado no .app.
+      - name: Notarize, staple and zip the macOS app
+        env:
+          MAC_NOTARY_KEY_P8: ${{ secrets.MAC_NOTARY_KEY_P8 }}
+          MAC_NOTARY_KEY_ID: ${{ secrets.MAC_NOTARY_KEY_ID }}
+          MAC_NOTARY_ISSUER_ID: ${{ secrets.MAC_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for nome in MAC_NOTARY_KEY_P8 MAC_NOTARY_KEY_ID MAC_NOTARY_ISSUER_ID; do
+            if [ -z "${!nome:-}" ]; then
+              echo "::error::the secret $nome is empty: register it in the release-v3-mac environment or skip the Mac"
+              exit 1
+            fi
+          done
+          app=cmd/jayflow/build/bin/JayFlow.app
+          chave="$RUNNER_TEMP/jayflow-notarizacao.p8"
+          envio="$RUNNER_TEMP/jayflow-envio.zip"
+          resposta="$RUNNER_TEMP/jayflow-notarizacao.json"
+          (umask 077 && printf '%s\n' "$MAC_NOTARY_KEY_P8" > "$chave")
+          ditto -c -k --keepParent "$app" "$envio"
+          rc=0
+          xcrun notarytool submit "$envio" --key "$chave" --key-id "$MAC_NOTARY_KEY_ID" \
+            --issuer "$MAC_NOTARY_ISSUER_ID" --wait --timeout 40m --output-format json > "$resposta" || rc=$?
+          cat "$resposta"
+          echo
+          ler() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2], ""))' "$resposta" "$1" || true; }
+          if [ "$rc" -ne 0 ] || [ "$(ler status)" != Accepted ]; then
+            id="$(ler id)"
+            if [ -n "$id" ]; then
+              xcrun notarytool log "$id" --key "$chave" --key-id "$MAC_NOTARY_KEY_ID" --issuer "$MAC_NOTARY_ISSUER_ID" || true
+            fi
+            echo "::error::the notarization was not accepted"
+            exit 1
+          fi
+          rm -f -- "$chave"
+          xcrun stapler staple "$app"
+          mkdir -p "$RUNNER_TEMP/dist"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/dist/JayFlow-${VERSION}-macos-universal.zip"
+
+      # Confere o que vai ser publicado: o .app tirado do zip final.
+      - name: Check the signature, the notarization ticket and the final zip
+        run: |
+          set -euo pipefail
+          zip="JayFlow-${VERSION}-macos-universal.zip"
+          conferido="$RUNNER_TEMP/conferencia"
+          laudo="$RUNNER_TEMP/jayflow-gatekeeper.txt"
+          ditto -x -k "$RUNNER_TEMP/dist/$zip" "$conferido"
+          app="$conferido/JayFlow.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          xcrun stapler validate "$app"
+          spctl -a -vv "$app" 2>&1 | sed '/^origin=/d' | tee "$laudo"
+          if ! grep -qx 'source=Notarized Developer ID' "$laudo"; then
+            echo "::error::Gatekeeper does not report a notarized Developer ID app"
+            exit 1
+          fi
+          (cd "$RUNNER_TEMP/dist" && shasum -a 256 "$zip" > SHA256SUMS-macos && cat SHA256SUMS-macos)
           {
             echo "## JayFlow ${VERSION} para macOS universal"
             echo
-            echo "**Não assinado nem notarizado.** O Gatekeeper bloqueia; é só para teste interno."
+            echo "Assinado com Developer ID, notarizado e grampeado."
             echo
             echo "Fonte: \`${SOURCE_SHA}\`."
             echo
             echo '```'
-            cat "$out/SHA256SUMS"
+            cat "$RUNNER_TEMP/dist/SHA256SUMS-macos"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete the temporary keychain and the key files
+        if: always()
+        run: |
+          set -euo pipefail
+          chaveiro="$RUNNER_TEMP/jayflow-assinatura.keychain-db"
+          rm -f -- "$RUNNER_TEMP/jayflow-certificado.p12" "$RUNNER_TEMP/jayflow-notarizacao.p8"
+          if [ -f "$chaveiro" ]; then
+            security delete-keychain "$chaveiro"
+          fi
 
       - name: Upload the macOS app
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: jayflow-macos-universal
+          name: dist-macos
           path: |
             ${{ runner.temp }}/dist/JayFlow-${{ needs.fonte.outputs.version }}-macos-universal.zip
-            ${{ runner.temp }}/dist/SHA256SUMS
+            ${{ runner.temp }}/dist/SHA256SUMS-macos
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -1366,8 +1496,10 @@ jobs:
           out="$RUNNER_TEMP/dist"
           first="$RUNNER_TEMP/first-gateway-build"
           mkdir -p "$out" "$first"
+          # O gateway leva o front dentro: a cópia sem comentários (TAREFA 529r5).
+          go run ./scripts/release/dist-limpo
           build_gateway() {
-            CGO_ENABLED=0 GOOS=linux GOARCH="$1" go build -trimpath -buildvcs=false \
+            CGO_ENABLED=0 GOOS=linux GOARCH="$1" go build -trimpath -buildvcs=false -tags production \
               -ldflags "-s -w -X main.Version=${VERSION} -X main.SourceSHA=${SOURCE_SHA} ${KEY_STAMP}" \
               -o "$2/jayflow-web-${VERSION}-linux-$1" ./cmd/jayflow-web
           }
@@ -1409,6 +1541,14 @@ jobs:
           cmp "$first/$app" "$out/$app"
           (cd "$out" && sha256sum "$app" > SHA256SUMS-app-linux)
 
+      # O cloudflared do celular (DSK-281): o binário oficial da versão fixada em
+      # scripts/release/cloudflared.pin. O tamanho e o sha256 são conferidos antes
+      # de ele entrar no dist, e de novo antes da assinatura.
+      - name: Fetch the pinned cloudflared
+        run: |
+          set -euo pipefail
+          bash scripts/release/cloudflared.sh baixar "$RUNNER_TEMP/dist"
+
       - name: Upload the Linux app and gateways
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -1419,6 +1559,7 @@ jobs:
             ${{ runner.temp }}/dist/jayflow-web-${{ needs.fonte.outputs.version }}-linux-amd64
             ${{ runner.temp }}/dist/jayflow-web-${{ needs.fonte.outputs.version }}-linux-arm64
             ${{ runner.temp }}/dist/SHA256SUMS-gateway
+            ${{ runner.temp }}/dist/cloudflared-linux-amd64
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
@@ -1427,8 +1568,18 @@ jobs:
   # release-v3 (revisor obrigatório, só tags v3.*), depois do build e das
   # fumaças. A chave precisa derivar a pública da variável antes de assinar.
   sign_publish:
-    needs: [fonte, windows, linux, fumaca, fumaca-usuario-comum]
-    if: startsWith(github.ref, 'refs/tags/v3.')
+    needs: [fonte, windows, linux, fumaca, fumaca-usuario-comum, macos]
+    # Com o macos podendo ser pulado, o success() implícito não serve: cada
+    # resultado é exigido aqui. Falha ou cancelamento do macos segura o release.
+    if: >-
+      !cancelled()
+      && startsWith(github.ref, 'refs/tags/v3.')
+      && needs.fonte.result == 'success'
+      && needs.windows.result == 'success'
+      && needs.linux.result == 'success'
+      && needs.fumaca.result == 'success'
+      && needs.fumaca-usuario-comum.result == 'success'
+      && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release-v3
@@ -1469,6 +1620,27 @@ jobs:
           merge-multiple: true
           path: dist
 
+      # O darwin entra no release e no manifesto só se o macos passou agora:
+      # um dist-macos de uma tentativa anterior da mesma rodada sai daqui.
+      - name: Keep the Mac app only if the macos job passed
+        env:
+          MAC_RESULT: ${{ needs.macos.result }}
+        run: |
+          set -euo pipefail
+          zip="JayFlow-$VERSION-macos-universal.zip"
+          if [ "$MAC_RESULT" = success ]; then
+            if [ ! -s "dist/$zip" ] || [ ! -s dist/SHA256SUMS-macos ]; then
+              echo "::error::the macos job passed but its app did not arrive"
+              exit 1
+            fi
+            (cd dist && sha256sum -c SHA256SUMS-macos)
+            echo "Mac: incluído nesta release." >> "$GITHUB_STEP_SUMMARY"
+          else
+            rm -f -- "dist/$zip" dist/SHA256SUMS-macos
+            echo "::warning::this release goes out without the Mac app (macos: $MAC_RESULT)"
+            echo "**Mac: fora desta release** (job macos: $MAC_RESULT)." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Build the signtool
         run: |
           set -euo pipefail
@@ -1493,12 +1665,22 @@ jobs:
         run: |
           set -euo pipefail
           CANAL="$CANAL" bash source/scripts/release/gerar-manifestos.sh "$VERSION" dist "$REPO"
-          for f in manifesto-v2.json latest.json linux-latest.json; do
+          for f in manifesto-v2.json latest.json linux-latest.json cloudflared-latest.json; do
             if [ ! -f "dist/$f" ]; then
               echo "::error::the signer did not write $f"
               exit 1
             fi
           done
+
+      # O que vai ao ar, conferido como o app e o motor do celular conferem, com a
+      # chave pública da variável e sem a privada.
+      - name: Check the manifests against the release public key
+        env:
+          EXPECTED_PUBLIC_KEY: ${{ vars.JAYFLOW_RELEASE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          (cd source && go build -trimpath -o "$RUNNER_TEMP/verificar" ./scripts/release/verificar-manifestos)
+          "$RUNNER_TEMP/verificar" -dir dist -versao "$VERSION" -repo "$REPO" -canal "$CANAL" -chave "$EXPECTED_PUBLIC_KEY"
 
       # O release nasce rascunho; os binários sobem primeiro e os manifestos
       # por último, e só então ele aparece. O estável vira o latest; o de
@@ -1516,9 +1698,9 @@ jobs:
           else
             gh release create "$TAG" -R "$REPO" --verify-tag --draft --prerelease --latest=false --title "JayFlow $VERSION (testes)" --notes-file "$RUNNER_TEMP/notas.md"
           fi
-          find dist -maxdepth 1 -type f ! -name manifesto-v2.json ! -name latest.json ! -name linux-latest.json -print0 |
+          find dist -maxdepth 1 -type f ! -name manifesto-v2.json ! -name latest.json ! -name linux-latest.json ! -name cloudflared-latest.json -print0 |
             xargs -0 gh release upload "$TAG" -R "$REPO"
-          gh release upload "$TAG" -R "$REPO" dist/latest.json dist/linux-latest.json
+          gh release upload "$TAG" -R "$REPO" dist/latest.json dist/linux-latest.json dist/cloudflared-latest.json
           gh release upload "$TAG" -R "$REPO" dist/manifesto-v2.json
           if [ "$CANAL" = estavel ]; then
             gh release edit "$TAG" -R "$REPO" --draft=false --latest
