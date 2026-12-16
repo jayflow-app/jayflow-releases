@@ -18,7 +18,7 @@ name: Release V3
 #
 # Os jobs de build e as fumaças são os do .github/workflows/desktop-app.yml
 # sem mudar a receita; a diferença é o carimbo da chave pública (vars), do
-# canal e da URL do manifesto. Os testes do fonte não rodam aqui (os logs são
+# canal, da URL do manifesto e do Antigravity. Os testes do fonte não rodam aqui (os logs são
 # públicos): o aceite é a bateria local no mesmo commit.
 #
 # Só o sign_publish vê a chave privada: no Environment release-v3, com revisor
@@ -50,6 +50,7 @@ concurrency:
 env:
   REPO: jayflow-app/jayflow-releases
   SOURCE_REPO: jayflow-app/jayflow
+  ANTIGRAVITY_STAMP: "-X github.com/julubileu/jayflow-v2/internal/controller.antigravity=ligado"
 
 jobs:
   # Lê a versão da tag, o canal pelo evento e o SHA do FONTE, e monta os
@@ -264,10 +265,10 @@ jobs:
           set -euo pipefail
           mkdir -p cmd/jayflow/embedded
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP}" \
+            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP} ${ANTIGRAVITY_STAMP}" \
             -o cmd/jayflow/embedded/jayflowd ./cmd/jayflowd
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP}" \
+            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP} ${ANTIGRAVITY_STAMP}" \
             -o cmd/jayflow/embedded/jayflowd-linux-arm64 ./cmd/jayflowd
           sha256sum cmd/jayflow/embedded/jayflowd cmd/jayflow/embedded/jayflowd-linux-arm64
 
@@ -288,9 +289,8 @@ jobs:
           printf 'amd64 --version: %s\narm64: EM_AARCH64\n' "$DAEMON_AMD64_VERSION"
           printf 'DAEMON_AMD64_VERSION=%s\nDAEMON_ARM64_ARCH=EM_AARCH64\n' "$DAEMON_AMD64_VERSION" >> "$GITHUB_ENV"
 
-      # A única diferença da receita do desktop-app.yml: o APP_STAMP do job
-      # fonte carimba a chave pública de release (vars, nunca segredo), o canal
-      # e a URL do manifesto desse canal.
+      # O APP_STAMP do job fonte carimba a chave pública, o canal e a URL do
+      # manifesto. O ANTIGRAVITY_STAMP vem do ambiente do workflow.
       - name: Build the stamped Windows app and NSIS installer twice
         working-directory: cmd/jayflow
         run: |
@@ -321,7 +321,7 @@ jobs:
 
           build_windows_app() {
             wails build "$@" -platform windows/amd64 -webview2 download -installscope user -trimpath \
-              -ldflags "-X main.DaemonVersion=${VERSION} -X main.AppVersion=${VERSION} ${APP_STAMP}"
+              -ldflags "-X main.DaemonVersion=${VERSION} -X main.AppVersion=${VERSION} ${APP_STAMP} ${ANTIGRAVITY_STAMP}"
           }
 
           NSIS_PROJECT="build/windows/installer/project.nsi"
@@ -1258,10 +1258,10 @@ jobs:
           set -euo pipefail
           mkdir -p cmd/jayflow/embedded
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP}" \
+            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP} ${ANTIGRAVITY_STAMP}" \
             -o cmd/jayflow/embedded/jayflowd ./cmd/jayflowd
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath \
-            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP}" \
+            -ldflags "-s -w -X main.Version=${VERSION} ${KEY_STAMP} ${ANTIGRAVITY_STAMP}" \
             -o cmd/jayflow/embedded/jayflowd-linux-arm64 ./cmd/jayflowd
           shasum -a 256 cmd/jayflow/embedded/jayflowd cmd/jayflow/embedded/jayflowd-linux-arm64
 
@@ -1298,7 +1298,7 @@ jobs:
           set -euo pipefail
           rm -rf -- build/bin
           wails build -platform darwin/universal -trimpath \
-            -ldflags "-X main.DaemonVersion=${VERSION} -X main.AppVersion=${VERSION} ${APP_STAMP}"
+            -ldflags "-X main.DaemonVersion=${VERSION} -X main.AppVersion=${VERSION} ${APP_STAMP} ${ANTIGRAVITY_STAMP}"
           if [ ! -d build/bin/JayFlow.app ]; then
             echo "::error::wails build did not produce cmd/jayflow/build/bin/JayFlow.app"
             ls -la build/bin || true
@@ -1500,7 +1500,7 @@ jobs:
           go run ./scripts/release/dist-limpo
           build_gateway() {
             CGO_ENABLED=0 GOOS=linux GOARCH="$1" go build -trimpath -buildvcs=false -tags production \
-              -ldflags "-s -w -X main.Version=${VERSION} -X main.SourceSHA=${SOURCE_SHA} ${KEY_STAMP}" \
+              -ldflags "-s -w -X main.Version=${VERSION} -X main.SourceSHA=${SOURCE_SHA} ${KEY_STAMP} ${ANTIGRAVITY_STAMP}" \
               -o "$2/jayflow-web-${VERSION}-linux-$1" ./cmd/jayflow-web
           }
           for arch in amd64 arm64; do
